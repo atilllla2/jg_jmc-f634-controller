@@ -1,9 +1,9 @@
 <!doctype html>
-<html lang="hu">
+<html lang="en">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="color-scheme" content="dark">
-<title>Kétmotoros vezérlő</title>
+<title>Dual Motor Controller</title>
 <style>
 *{box-sizing:border-box}
 body{margin:0;background:#171916;color:#f5f4ed;font:1rem system-ui,sans-serif}
@@ -30,22 +30,22 @@ output{font-variant-numeric:tabular-nums;font-weight:700}
 </style>
 <main>
 <header>
-<h1>Kétmotoros vezérlő</h1>
+<h1>Dual Motor Controller</h1>
 <div class="actions">
-<button id="fullscreen">Teljes képernyő</button>
-<button id="gamepad" aria-pressed="false">Kontroller</button>
-<button id="stop">Mindkettő STOP</button>
+<button id="fullscreen">Full screen</button>
+<button id="gamepad" aria-pressed="false">Xbox controller</button>
+<button id="stop">STOP both</button>
 </div>
 </header>
-<p id="pad-status" class="pad-status" role="status" hidden></p>
+<p id="pad-status" class="pad-status" role="status">Connect either motor, then drag its slider. Release to stop.</p>
 <div class="grid">
-<section class="motor" aria-label="Bal motor"></section>
-<section class="motor" aria-label="Jobb motor"></section>
+<section class="motor" aria-label="Left motor"></section>
+<section class="motor" aria-label="Right motor"></section>
 </div>
 </main>
 <template id="motor">
 <button class="connect"></button>
-<p class="status" role="status">Nincs csatlakoztatva</p>
+<p class="status" role="status">Not connected</p>
 <div class="rail" role="slider" aria-orientation="vertical" aria-valuemin="-100" aria-valuemax="100" aria-valuenow="0" aria-disabled="true" tabindex="0">
   <span class="thumb" aria-hidden="true">≡</span>
 </div>
@@ -59,7 +59,7 @@ const demo = new URLSearchParams(location.search).has('demo');
 
 function packet(power) {
   const direction = power > 0 ? 1 : power < 0 ? 2 : 0;
-  const bytes = Uint8Array.of(0x5a, 0x6b, 2, 0, 5, direction, Math.round(255 * Math.abs(power) / 100), 0, 0, 1, 0);
+  const bytes = Uint8Array.of(0x5a, 0x6b, 2, 0, 5, direction, Math.floor(255 * Math.abs(power) / 100), direction, 0, 1, 0);
   bytes[10] = bytes.reduce((sum, byte) => sum + byte, 0) & 255;
   return bytes;
 }
@@ -67,6 +67,7 @@ function packet(power) {
 let gamepadMode = false;
 let padIndex = null;
 let armed = false;
+let padStopHeld = false;
 let frame = null;
 let pageActive = true;
 const gamepadButton = document.querySelector('#gamepad');
@@ -84,13 +85,16 @@ class Motor {
     this.pointer = null;
     this.key = null;
     this.power = 0;
-    this.rail.setAttribute('aria-label', this.name + ' teljesítménye');
-    if (demo) this.status.textContent = 'Demó';
+    this.waitForNeutral = true;
+    this.rail.setAttribute('aria-label', this.name + ' power');
+    if (demo) this.status.textContent = 'Demo mode';
     this.render();
     this.connectButton.addEventListener('click', () => this.toggleConnection());
     this.rail.addEventListener('pointerdown', event => {
-      if (gamepadMode || !this.session?.ready || this.session.closing || this.pointer !== null ||
+      if (!this.session?.ready || this.session.closing || this.pointer !== null ||
           this.key !== null || event.button !== 0) return;
+      event.preventDefault();
+      this.waitForNeutral = true;
       this.rail.setPointerCapture(event.pointerId);
       this.pointer = event.pointerId;
       this.moveTo(event.clientY);
@@ -104,10 +108,11 @@ class Motor {
       });
     }
     this.rail.addEventListener('keydown', event => {
-      if (gamepadMode || !['ArrowUp', 'ArrowDown'].includes(event.key) || !this.session?.ready ||
+      if (!['ArrowUp', 'ArrowDown'].includes(event.key) || !this.session?.ready ||
           this.session.closing || this.pointer !== null) return;
       event.preventDefault();
       if (this.key && this.key !== event.key) return;
+      this.waitForNeutral = true;
       this.key = event.key;
       this.setPower(Math.max(-100, Math.min(100, this.power + (event.key === 'ArrowUp' ? 10 : -10))));
     });
@@ -128,10 +133,10 @@ class Motor {
     this.rail.style.setProperty('--position', 'calc(' + (50 - this.power / 2) + '% + ' + (this.power * .22) + 'px)');
     this.rail.setAttribute('aria-valuenow', this.power);
     this.rail.classList.toggle('offline', !this.session?.ready || !!this.session.closing);
-    this.rail.setAttribute('aria-disabled', String(gamepadMode || !this.session?.ready || !!this.session.closing));
+    this.rail.setAttribute('aria-disabled', String(!this.session?.ready || !!this.session.closing));
     this.output.textContent = (this.power > 0 ? '+' : '') + this.power + '%';
     this.connectButton.textContent = demo ? this.name : this.name +
-      (this.session?.ready ? ' leválasztása' : ' csatlakoztatása');
+      (this.session?.ready ? ' · Disconnect' : ' · Connect');
     this.connectButton.disabled = demo || !!(this.session && (!this.session.ready || this.session.closing));
   }
 
@@ -143,7 +148,7 @@ class Motor {
     if (!active?.ready) return;
     if (power === 0) {
       active.move = null;
-      active.stop = true;
+      active.stops = 5;
     } else {
       active.move = power;
     }
@@ -151,9 +156,21 @@ class Motor {
   }
 
   center() {
+    const pointer = this.pointer;
     this.pointer = null;
     this.key = null;
+    this.waitForNeutral = true;
+    if (pointer !== null && this.rail.hasPointerCapture(pointer)) this.rail.releasePointerCapture(pointer);
     this.setPower(0, true);
+  }
+
+  applyGamepad(power) {
+    if (!this.session?.ready || this.session.closing || this.pointer !== null || this.key !== null) return;
+    if (this.waitForNeutral) {
+      if (power === 0) this.waitForNeutral = false;
+      return;
+    }
+    this.setPower(power);
   }
 
   clear(active, message, stopOther) {
@@ -170,15 +187,15 @@ class Motor {
     if (active.writing) return;
     active.writing = true;
     try {
-      while (this.session === active && (active.stop || active.move != null)) {
-        const power = active.stop ? 0 : active.move;
-        if (active.stop) active.stop = false;
+      while (this.session === active && (active.stops > 0 || active.move != null)) {
+        const power = active.stops > 0 ? 0 : active.move;
+        if (active.stops > 0) active.stops--;
         else active.move = null;
         await active.send(packet(power));
       }
-      if (active.closing) this.clear(active, 'Nincs csatlakoztatva', false);
+      if (active.closing) this.clear(active, 'Not connected', false);
     } catch {
-      this.clear(active, 'A kapcsolat megszakadt. Ellenőrizd a motor állását.', true);
+      this.clear(active, 'Bluetooth command failed. Check whether the motor stopped.', true);
     } finally {
       active.writing = false;
     }
@@ -192,44 +209,44 @@ class Motor {
       return;
     }
     if (!navigator.bluetooth) {
-      this.status.textContent = 'A Bluetooth-hoz nyisd meg Androidos Chrome-ban, HTTPS-ről.';
+      this.status.textContent = 'Open this HTTPS page directly in Chrome on Android to use Bluetooth.';
       return;
     }
     if (motors.some(motor => motor.session && !motor.session.ready)) {
-      this.status.textContent = 'Várd meg a másik motor csatlakozását.';
+      this.status.textContent = 'Wait for the other motor to finish connecting.';
       return;
     }
     const active = {};
     this.session = active;
     this.render();
-    this.status.textContent = 'Motor keresése…';
-    let failure = 'A Bluetooth-csatlakozás sikertelen.';
+    this.status.textContent = 'Looking for a motor…';
+    let failure = 'Could not connect. Close XP Block or any other motor controller and try again.';
     try {
       const device = await navigator.bluetooth.requestDevice({
-        filters: [{namePrefix:'JG_JMC'}],
+        filters: [{namePrefix:'JG_JMC'}, {namePrefix:'JG-JMC'}, {services:[SERVICE]}],
         optionalServices: [SERVICE],
       });
       if (motors.some(motor => motor !== this && motor.session?.device?.id === device.id)) {
-        this.clear(active, 'Ez a motor már a másik csúszkához tartozik.', false);
+        this.clear(active, 'This motor is already assigned to the other slider.', false);
         return;
       }
       active.device = device;
-      active.onDisconnect = () => this.clear(active, 'Megszakadt a kapcsolat. Ellenőrizd a motor állását.', true);
+      active.onDisconnect = () => this.clear(active, 'Bluetooth disconnected. Check whether the motor stopped.', true);
       device.addEventListener('gattserverdisconnected', active.onDisconnect);
       const server = await device.gatt.connect();
-      failure = 'A motoron nem érhető el az XP Block vezérlés.';
+      failure = 'The motor did not expose the XC-6 Bluetooth service (FFF0/FFF2).';
       const service = await server.getPrimaryService(SERVICE);
       const characteristic = await service.getCharacteristic(COMMAND);
       if (!characteristic.properties.write) throw new Error('FFF2 requires write with response');
       active.send = bytes => characteristic.writeValueWithResponse(bytes);
-      failure = 'A motor nem fogadta a kezdő STOP parancsot.';
+      failure = 'The motor did not acknowledge the initial STOP command.';
       await active.send(packet(0));
       if (this.session !== active) return;
       active.ready = true;
-      this.status.textContent = device.name;
+      this.status.textContent = 'Connected · ' + (device.name?.trim() || 'XC-6');
       this.render();
     } catch (error) {
-      this.clear(active, error.name === 'NotFoundError' && !active.device ? 'Nincs kiválasztott motor.' : failure, false);
+      this.clear(active, error.name === 'NotFoundError' && !active.device ? 'No motor selected. Switch it on and try again.' : failure, false);
     }
   }
 }
@@ -259,12 +276,13 @@ function pollGamepad() {
     pads = Array.from(navigator.getGamepads());
   } catch {
     stop();
-    padMessage('A böngésző nem ad hozzáférést a kontrollerhez.');
+    padMessage('This browser did not grant access to the controller.');
     return;
   }
 
   if (padIndex !== null && !pads[padIndex]?.connected) {
     padIndex = null;
+    padStopHeld = false;
     stop();
   }
 
@@ -272,22 +290,22 @@ function pollGamepad() {
     pads.find(item => item?.connected && item.mapping === 'standard' && item.axes.length >= 4) :
     pads[padIndex];
   if (!pad) {
-    padMessage('Párosítsd az Xbox kontrollert, majd nyomj meg rajta egy gombot.');
+    padMessage('Pair your Xbox controller in Android settings, then press a button on it.');
   } else {
     padIndex = pad.index;
     const powers = [stickPower(pad.axes[1]), stickPower(pad.axes[3])];
-    const bothReady = motors.every(motor => motor.session?.ready && !motor.session.closing);
-    if (!bothReady || pad.buttons[1]?.pressed) {
-      if (armed) stop();
-      padMessage(bothReady ? 'STOP · Engedd el a B gombot és a karokat.' :
-        'A kontroller csatlakozott. Csatlakoztasd mindkét motort.');
+    const pressed = Boolean(pad.buttons[1]?.pressed);
+    if (pressed && !padStopHeld) stop();
+    padStopHeld = pressed;
+    if (pressed) {
+      padMessage('STOP · Release B and center both sticks.');
     } else {
       if (!armed && powers.every(power => power === 0)) armed = true;
       if (armed) {
-        motors.forEach((motor, index) => motor.setPower(powers[index]));
-        padMessage('Kontroller aktív · B: mindkettő STOP');
+        motors.forEach((motor, index) => motor.applyGamepad(powers[index]));
+        padMessage('Xbox controller active · B stops both motors. Touch sliders also work.');
       } else {
-        padMessage('A vezérléshez engedd középre mindkét kart.');
+        padMessage('Center both sticks to enable controller input. Touch sliders also work.');
       }
     }
   }
@@ -308,13 +326,14 @@ function suspendGamepad() {
 gamepadButton.addEventListener('click', () => {
   if (typeof navigator.getGamepads !== 'function') {
     padStatus.hidden = false;
-    padMessage('A kontrollerhez nyisd meg a vezérlőt Androidos Chrome-ban, HTTPS-ről.');
+    padMessage('Open this HTTPS page directly in Chrome on Android to use a controller.');
     return;
   }
   gamepadMode = !gamepadMode;
   gamepadButton.setAttribute('aria-pressed', String(gamepadMode));
-  padStatus.hidden = !gamepadMode;
+  if (!gamepadMode) padMessage('Connect either motor, then drag its slider. Release to stop.');
   padIndex = null;
+  padStopHeld = false;
   suspendGamepad();
   scheduleGamepad();
 });
@@ -323,8 +342,9 @@ document.querySelector('#stop').addEventListener('click', stop);
 window.addEventListener('gamepaddisconnected', event => {
   if (!gamepadMode || event.gamepad.index !== padIndex) return;
   padIndex = null;
+  padStopHeld = false;
   stop();
-  padMessage('A kontroller kapcsolata megszakadt.');
+  padMessage('Controller disconnected.');
   scheduleGamepad();
 });
 window.addEventListener('blur', () => {
