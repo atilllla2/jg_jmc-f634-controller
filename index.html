@@ -13,6 +13,7 @@ h1{font-size:clamp(1.05rem,3.8vw,1.5rem);margin:0;letter-spacing:-.04em}
 .actions{display:flex;gap:6px}
 button{color:inherit;background:#393d32;border:1px solid #585e4d;border-radius:10px;padding:8px;font:inherit;font-weight:650;min-height:36px}
 button:focus-visible,.rail:focus-visible{outline:2px solid #fff;outline-offset:3px}
+.pad-controls{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .pad-status{margin:0;color:#d9ddcd;font-size:.84rem;min-height:1.2em}
 #gamepad[aria-pressed=true]{background:#f5cb4e;color:#292410;border-color:transparent}
 #stop{background:#86392f;border-color:#a75043}
@@ -33,11 +34,14 @@ output{font-variant-numeric:tabular-nums;font-weight:700}
 <h1>Dual Motor Controller</h1>
 <div class="actions">
 <button id="fullscreen">Full screen</button>
-<button id="gamepad" aria-pressed="false">Xbox controller</button>
+<button id="gamepad" aria-pressed="false">Game controller</button>
 <button id="stop">STOP both</button>
 </div>
 </header>
+<div class="pad-controls">
 <p id="pad-status" class="pad-status" role="status">Connect either motor, then drag its slider. Release to stop.</p>
+<button id="calibrate" hidden>Calibrate controller</button>
+</div>
 <div class="grid">
 <section class="motor" aria-label="Left motor"></section>
 <section class="motor" aria-label="Right motor"></section>
@@ -66,12 +70,17 @@ function packet(power) {
 
 let gamepadMode = false;
 let padIndex = null;
+let padId = null;
+let selectedPad = null;
+let profile = null;
+let calibration = null;
 let armed = false;
 let padStopHeld = false;
 let frame = null;
 let pageActive = true;
 const gamepadButton = document.querySelector('#gamepad');
 const padStatus = document.querySelector('#pad-status');
+const calibrateButton = document.querySelector('#calibrate');
 
 class Motor {
   constructor(panel) {
@@ -268,6 +277,92 @@ function stickPower(value) {
   return value < 0 ? power : -power;
 }
 
+function profileKey(pad) {
+  return 'motor-controller:' + JSON.stringify([pad.id, pad.axes.length, pad.buttons.length]);
+}
+
+function loadProfile(pad) {
+  if (pad.mapping === 'standard' && pad.axes.length >= 4) {
+    return {sticks: [{axis: 1, center: 0, up: -1}, {axis: 3, center: 0, up: -1}], stop: 1};
+  }
+  try {
+    const saved = JSON.parse(localStorage.getItem(profileKey(pad)));
+    if (saved?.sticks?.length === 2 && saved.sticks[0]?.axis !== saved.sticks[1]?.axis &&
+        saved.sticks.every(stick => stick && Number.isInteger(stick.axis) && stick.axis >= 0 &&
+          stick.axis < pad.axes.length && Number.isFinite(stick.center) && Math.abs(stick.center) <= 1 &&
+          (stick.up === 1 || stick.up === -1)) &&
+        Number.isInteger(saved.stop) && saved.stop >= 0 && saved.stop < pad.buttons.length) {
+      return saved;
+    }
+  } catch {
+    // Calibration still works for the current session when storage is unavailable.
+  }
+  return null;
+}
+
+function readStick(pad, stick) {
+  const displacement = pad.axes[stick.axis] - stick.center;
+  const travel = displacement > 0 ? 1 - stick.center : 1 + stick.center;
+  const normalized = displacement / Math.max(.25, travel);
+  return stickPower(-stick.up * normalized);
+}
+
+function forgetPad() {
+  padIndex = null;
+  padId = null;
+  selectedPad = null;
+  padStopHeld = false;
+  profile = null;
+  calibration = null;
+  calibrateButton.hidden = true;
+}
+
+calibrateButton.addEventListener('click', () => {
+  if (!selectedPad || !gamepadMode) return;
+  stop();
+  profile = null;
+  calibration = {baseline: Array.from(selectedPad.axes), sticks: [], phase: 'left'};
+  padMessage('Push the left stick straight up.');
+});
+
+function calibrate(pad) {
+  const state = calibration;
+  if (state.phase === 'left' || state.phase === 'right') {
+    const first = state.sticks[0];
+    const moved = [];
+    pad.axes.forEach((value, axis) => {
+      if (axis === first?.axis) return;
+      const delta = value - state.baseline[axis];
+      if (Math.abs(delta) >= .35) moved.push({axis, delta});
+    });
+    if (moved.length !== 1 || Math.abs(moved[0].delta) < .55) return;
+    const {axis, delta} = moved[0];
+    state.sticks.push({axis, center: state.baseline[axis], up: Math.sign(delta)});
+    state.phase = first ? 'center-right' : 'center-left';
+    padMessage('Release the stick to its center.');
+    return;
+  }
+
+  if (state.sticks.some(stick => readStick(pad, stick) !== 0)) return;
+  if (state.phase === 'center-left') {
+    state.phase = 'right';
+    padMessage('Push the right stick straight up.');
+    return;
+  }
+  const pressed = pad.buttons.findIndex(button => button.pressed);
+  if (state.phase === 'center-right') {
+    if (pressed !== -1) return;
+    state.phase = 'stop-button';
+    padMessage('Press the button you want to use to stop both motors, for example B.');
+    return;
+  }
+  if (pressed === -1) return;
+  profile = {sticks: state.sticks, stop: pressed};
+  calibration = null;
+  try { localStorage.setItem(profileKey(pad), JSON.stringify(profile)); } catch {}
+  padMessage('Controller calibrated. Release the stop button and center both sticks.');
+}
+
 function pollGamepad() {
   frame = null;
   if (!gamepadMode || !pageActive || document.hidden) return;
@@ -280,30 +375,46 @@ function pollGamepad() {
     return;
   }
 
-  if (padIndex !== null && !pads[padIndex]?.connected) {
-    padIndex = null;
-    padStopHeld = false;
+  if (padIndex !== null && (!pads[padIndex]?.connected || pads[padIndex].id !== padId)) {
+    forgetPad();
     stop();
   }
 
-  const pad = padIndex === null ?
-    pads.find(item => item?.connected && item.mapping === 'standard' && item.axes.length >= 4) :
-    pads[padIndex];
+  const usable = item => item?.connected && item.axes.length >= 2 && item.buttons.length > 0;
+  const pad = padIndex === null ? (
+    pads.find(item => usable(item) && item.mapping === 'standard' && item.axes.length >= 4) ??
+    pads.find(item => usable(item) && /gamesir.*t3s/i.test(item.id)) ??
+    pads.find(usable)
+  ) : pads[padIndex];
   if (!pad) {
-    padMessage('Pair your Xbox controller in Android settings, then press a button on it.');
-  } else {
+    padMessage('Pair your controller in Android settings, then press a button on it.');
+    scheduleGamepad();
+    return;
+  }
+  if (padIndex === null) {
     padIndex = pad.index;
-    const powers = [stickPower(pad.axes[1]), stickPower(pad.axes[3])];
-    const pressed = Boolean(pad.buttons[1]?.pressed);
+    padId = pad.id;
+    profile = loadProfile(pad);
+    calibrateButton.hidden = pad.mapping === 'standard' && pad.axes.length >= 4;
+  }
+  selectedPad = pad;
+  if (calibration) {
+    calibrate(pad);
+  } else if (!profile) {
+    padMessage((pad.id || 'Controller') + ' detected. Center both sticks, then select Calibrate controller.');
+  } else {
+    const powers = profile.sticks.map(stick => readStick(pad, stick));
+    const pressed = Boolean(pad.buttons[profile.stop]?.pressed);
     if (pressed && !padStopHeld) stop();
     padStopHeld = pressed;
     if (pressed) {
-      padMessage('STOP · Release B and center both sticks.');
+      padMessage('STOP · Release the stop button and center both sticks.');
     } else {
       if (!armed && powers.every(power => power === 0)) armed = true;
       if (armed) {
         motors.forEach((motor, index) => motor.applyGamepad(powers[index]));
-        padMessage('Xbox controller active · B stops both motors. Touch sliders also work.');
+        padMessage(pad.mapping === 'standard' ? 'Controller active · B stops both motors. Touch sliders also work.' :
+          'Controller active · Your assigned button stops both motors. Touch sliders also work.');
       } else {
         padMessage('Center both sticks to enable controller input. Touch sliders also work.');
       }
@@ -332,8 +443,7 @@ gamepadButton.addEventListener('click', () => {
   gamepadMode = !gamepadMode;
   gamepadButton.setAttribute('aria-pressed', String(gamepadMode));
   if (!gamepadMode) padMessage('Connect either motor, then drag its slider. Release to stop.');
-  padIndex = null;
-  padStopHeld = false;
+  forgetPad();
   suspendGamepad();
   scheduleGamepad();
 });
@@ -341,8 +451,7 @@ gamepadButton.addEventListener('click', () => {
 document.querySelector('#stop').addEventListener('click', stop);
 window.addEventListener('gamepaddisconnected', event => {
   if (!gamepadMode || event.gamepad.index !== padIndex) return;
-  padIndex = null;
-  padStopHeld = false;
+  forgetPad();
   stop();
   padMessage('Controller disconnected.');
   scheduleGamepad();
