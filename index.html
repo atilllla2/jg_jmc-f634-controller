@@ -1,0 +1,358 @@
+<!doctype html>
+<html lang="hu">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<title>Kétmotoros vezérlő</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#171916;color:#f5f4ed;font:1rem system-ui,sans-serif}
+main{width:min(100%,850px);height:100dvh;min-height:290px;margin:auto;padding:max(8px,env(safe-area-inset-top)) max(12px,env(safe-area-inset-right)) max(8px,env(safe-area-inset-bottom)) max(12px,env(safe-area-inset-left));display:grid;grid-template-rows:auto auto minmax(0,1fr);gap:8px}
+header{display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap}
+h1{font-size:clamp(1.05rem,3.8vw,1.5rem);margin:0;letter-spacing:-.04em}
+.actions{display:flex;gap:6px}
+button{color:inherit;background:#393d32;border:1px solid #585e4d;border-radius:10px;padding:8px;font:inherit;font-weight:650;min-height:36px}
+button:focus-visible,.rail:focus-visible{outline:2px solid #fff;outline-offset:3px}
+.pad-status{margin:0;color:#d9ddcd;font-size:.84rem;min-height:1.2em}
+#gamepad[aria-pressed=true]{background:#f5cb4e;color:#292410;border-color:transparent}
+#stop{background:#86392f;border-color:#a75043}
+.grid{grid-row:3;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+.motor{display:grid;grid-template-rows:auto auto minmax(100px,1fr) auto;gap:4px;padding:8px;background:#242721;border:1px solid #414539;border-radius:14px;text-align:center;min-height:0}
+.motor button{width:100%;font-size:.9rem}
+.status{margin:0;min-height:1.2em;line-height:1.2;font-size:.8rem;color:#c7cbbf;overflow-wrap:anywhere}
+.rail{position:relative;min-height:100px;width:min(100%,150px);margin:auto;height:100%;touch-action:none;user-select:none;-webkit-touch-callout:none;--position:50%}
+.rail::before{content:'';position:absolute;inset:23px calc(50% - 3px);border-radius:8px;background:#595f4e}
+.rail::after{content:'';position:absolute;top:50%;left:calc(50% - 29px);width:58px;height:2px;background:#696e60}
+.thumb{position:absolute;z-index:1;left:50%;top:var(--position);transform:translate(-50%,-50%);width:70px;height:42px;border-radius:14px;background:#f5cb4e;color:#292410;display:grid;place-items:center;font-size:1.4rem;font-weight:800;pointer-events:none}
+.rail.offline .thumb{background:#72766a}
+output{font-variant-numeric:tabular-nums;font-weight:700}
+@media (orientation:portrait){main{height:min(100dvh,520px)} .rail{width:min(100%,115px)}}
+</style>
+<main>
+<header>
+<h1>Kétmotoros vezérlő</h1>
+<div class="actions">
+<button id="fullscreen">Teljes képernyő</button>
+<button id="gamepad" aria-pressed="false">Kontroller</button>
+<button id="stop">Mindkettő STOP</button>
+</div>
+</header>
+<p id="pad-status" class="pad-status" role="status" hidden></p>
+<div class="grid">
+<section class="motor" aria-label="Bal motor"></section>
+<section class="motor" aria-label="Jobb motor"></section>
+</div>
+</main>
+<template id="motor">
+<button class="connect"></button>
+<p class="status" role="status">Nincs csatlakoztatva</p>
+<div class="rail" role="slider" aria-orientation="vertical" aria-valuemin="-100" aria-valuemax="100" aria-valuenow="0" aria-disabled="true" tabindex="0">
+  <span class="thumb" aria-hidden="true">≡</span>
+</div>
+<output>0%</output>
+</template>
+<script>
+'use strict';
+const SERVICE = '0000fff0-0000-1000-8000-00805f9b34fb';
+const COMMAND = '0000fff2-0000-1000-8000-00805f9b34fb';
+const demo = new URLSearchParams(location.search).has('demo');
+
+function packet(power) {
+  const direction = power > 0 ? 1 : power < 0 ? 2 : 0;
+  const bytes = Uint8Array.of(0x5a, 0x6b, 2, 0, 5, direction, Math.round(255 * Math.abs(power) / 100), 0, 0, 1, 0);
+  bytes[10] = bytes.reduce((sum, byte) => sum + byte, 0) & 255;
+  return bytes;
+}
+
+let gamepadMode = false;
+let padIndex = null;
+let armed = false;
+let frame = null;
+let pageActive = true;
+const gamepadButton = document.querySelector('#gamepad');
+const padStatus = document.querySelector('#pad-status');
+
+class Motor {
+  constructor(panel) {
+    panel.append(document.querySelector('#motor').content.cloneNode(true));
+    this.name = panel.getAttribute('aria-label');
+    this.connectButton = panel.querySelector('.connect');
+    this.status = panel.querySelector('.status');
+    this.rail = panel.querySelector('.rail');
+    this.output = panel.querySelector('output');
+    this.session = demo ? {ready:true, send:async () => {}} : null;
+    this.pointer = null;
+    this.key = null;
+    this.power = 0;
+    this.rail.setAttribute('aria-label', this.name + ' teljesítménye');
+    if (demo) this.status.textContent = 'Demó';
+    this.render();
+    this.connectButton.addEventListener('click', () => this.toggleConnection());
+    this.rail.addEventListener('pointerdown', event => {
+      if (gamepadMode || !this.session?.ready || this.session.closing || this.pointer !== null ||
+          this.key !== null || event.button !== 0) return;
+      this.rail.setPointerCapture(event.pointerId);
+      this.pointer = event.pointerId;
+      this.moveTo(event.clientY);
+    });
+    this.rail.addEventListener('pointermove', event => {
+      if (event.pointerId === this.pointer) this.moveTo(event.clientY);
+    });
+    for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) {
+      this.rail.addEventListener(type, event => {
+        if (event.pointerId === this.pointer) this.center();
+      });
+    }
+    this.rail.addEventListener('keydown', event => {
+      if (gamepadMode || !['ArrowUp', 'ArrowDown'].includes(event.key) || !this.session?.ready ||
+          this.session.closing || this.pointer !== null) return;
+      event.preventDefault();
+      if (this.key && this.key !== event.key) return;
+      this.key = event.key;
+      this.setPower(Math.max(-100, Math.min(100, this.power + (event.key === 'ArrowUp' ? 10 : -10))));
+    });
+    window.addEventListener('keyup', event => {
+      if (this.key === event.key) this.center();
+    });
+    this.rail.addEventListener('blur', () => { if (this.key) this.center(); });
+    this.rail.addEventListener('contextmenu', event => event.preventDefault());
+  }
+
+  moveTo(y) {
+    const {top, height} = this.rail.getBoundingClientRect();
+    const position = (top + height / 2 - y) / Math.max(1, height / 2 - 22);
+    this.setPower(Math.max(-100, Math.min(100, 5 * Math.round(position * 20))));
+  }
+
+  render() {
+    this.rail.style.setProperty('--position', 'calc(' + (50 - this.power / 2) + '% + ' + (this.power * .22) + 'px)');
+    this.rail.setAttribute('aria-valuenow', this.power);
+    this.rail.classList.toggle('offline', !this.session?.ready || !!this.session.closing);
+    this.rail.setAttribute('aria-disabled', String(gamepadMode || !this.session?.ready || !!this.session.closing));
+    this.output.textContent = (this.power > 0 ? '+' : '') + this.power + '%';
+    this.connectButton.textContent = demo ? this.name : this.name +
+      (this.session?.ready ? ' leválasztása' : ' csatlakoztatása');
+    this.connectButton.disabled = demo || !!(this.session && (!this.session.ready || this.session.closing));
+  }
+
+  setPower(power, force = false) {
+    if (this.power === power && !force) return;
+    this.power = power;
+    this.render();
+    const active = this.session;
+    if (!active?.ready) return;
+    if (power === 0) {
+      active.move = null;
+      active.stop = true;
+    } else {
+      active.move = power;
+    }
+    void this.flush(active);
+  }
+
+  center() {
+    this.pointer = null;
+    this.key = null;
+    this.setPower(0, true);
+  }
+
+  clear(active, message, stopOther) {
+    if (this.session !== active) return;
+    this.session = null;
+    this.center();
+    active.device?.removeEventListener('gattserverdisconnected', active.onDisconnect);
+    if (active.device?.gatt.connected) active.device.gatt.disconnect();
+    this.status.textContent = message;
+    if (stopOther) stop();
+  }
+
+  async flush(active) {
+    if (active.writing) return;
+    active.writing = true;
+    try {
+      while (this.session === active && (active.stop || active.move != null)) {
+        const power = active.stop ? 0 : active.move;
+        if (active.stop) active.stop = false;
+        else active.move = null;
+        await active.send(packet(power));
+      }
+      if (active.closing) this.clear(active, 'Nincs csatlakoztatva', false);
+    } catch {
+      this.clear(active, 'A kapcsolat megszakadt. Ellenőrizd a motor állását.', true);
+    } finally {
+      active.writing = false;
+    }
+  }
+
+  async toggleConnection() {
+    if (this.session?.ready) {
+      if (gamepadMode) stop();
+      this.session.closing = true;
+      this.center();
+      return;
+    }
+    if (!navigator.bluetooth) {
+      this.status.textContent = 'A Bluetooth-hoz nyisd meg Androidos Chrome-ban, HTTPS-ről.';
+      return;
+    }
+    if (motors.some(motor => motor.session && !motor.session.ready)) {
+      this.status.textContent = 'Várd meg a másik motor csatlakozását.';
+      return;
+    }
+    const active = {};
+    this.session = active;
+    this.render();
+    this.status.textContent = 'Motor keresése…';
+    let failure = 'A Bluetooth-csatlakozás sikertelen.';
+    try {
+      const device = await navigator.bluetooth.requestDevice({
+        filters: [{namePrefix:'JG_JMC'}],
+        optionalServices: [SERVICE],
+      });
+      if (motors.some(motor => motor !== this && motor.session?.device?.id === device.id)) {
+        this.clear(active, 'Ez a motor már a másik csúszkához tartozik.', false);
+        return;
+      }
+      active.device = device;
+      active.onDisconnect = () => this.clear(active, 'Megszakadt a kapcsolat. Ellenőrizd a motor állását.', true);
+      device.addEventListener('gattserverdisconnected', active.onDisconnect);
+      const server = await device.gatt.connect();
+      failure = 'A motoron nem érhető el az XP Block vezérlés.';
+      const service = await server.getPrimaryService(SERVICE);
+      const characteristic = await service.getCharacteristic(COMMAND);
+      if (!characteristic.properties.write) throw new Error('FFF2 requires write with response');
+      active.send = bytes => characteristic.writeValueWithResponse(bytes);
+      failure = 'A motor nem fogadta a kezdő STOP parancsot.';
+      await active.send(packet(0));
+      if (this.session !== active) return;
+      active.ready = true;
+      this.status.textContent = device.name;
+      this.render();
+    } catch (error) {
+      this.clear(active, error.name === 'NotFoundError' && !active.device ? 'Nincs kiválasztott motor.' : failure, false);
+    }
+  }
+}
+
+const motors = Array.from(document.querySelectorAll('.motor'), panel => new Motor(panel));
+function stop() {
+  armed = false;
+  motors.forEach(motor => motor.center());
+}
+
+function padMessage(message) {
+  if (padStatus.textContent !== message) padStatus.textContent = message;
+}
+
+function stickPower(value) {
+  const magnitude = Math.abs(value);
+  if (!Number.isFinite(value) || magnitude <= .12) return 0;
+  const power = Math.max(5, 5 * Math.round(20 * Math.min(1, (magnitude - .12) / .88)));
+  return value < 0 ? power : -power;
+}
+
+function pollGamepad() {
+  frame = null;
+  if (!gamepadMode || !pageActive || document.hidden) return;
+  let pads;
+  try {
+    pads = Array.from(navigator.getGamepads());
+  } catch {
+    stop();
+    padMessage('A böngésző nem ad hozzáférést a kontrollerhez.');
+    return;
+  }
+
+  if (padIndex !== null && !pads[padIndex]?.connected) {
+    padIndex = null;
+    stop();
+  }
+
+  const pad = padIndex === null ?
+    pads.find(item => item?.connected && item.mapping === 'standard' && item.axes.length >= 4) :
+    pads[padIndex];
+  if (!pad) {
+    padMessage('Párosítsd az Xbox kontrollert, majd nyomj meg rajta egy gombot.');
+  } else {
+    padIndex = pad.index;
+    const powers = [stickPower(pad.axes[1]), stickPower(pad.axes[3])];
+    const bothReady = motors.every(motor => motor.session?.ready && !motor.session.closing);
+    if (!bothReady || pad.buttons[1]?.pressed) {
+      if (armed) stop();
+      padMessage(bothReady ? 'STOP · Engedd el a B gombot és a karokat.' :
+        'A kontroller csatlakozott. Csatlakoztasd mindkét motort.');
+    } else {
+      if (!armed && powers.every(power => power === 0)) armed = true;
+      if (armed) {
+        motors.forEach((motor, index) => motor.setPower(powers[index]));
+        padMessage('Kontroller aktív · B: mindkettő STOP');
+      } else {
+        padMessage('A vezérléshez engedd középre mindkét kart.');
+      }
+    }
+  }
+  scheduleGamepad();
+}
+
+function scheduleGamepad() {
+  if (frame === null && gamepadMode && pageActive && !document.hidden)
+    frame = requestAnimationFrame(pollGamepad);
+}
+
+function suspendGamepad() {
+  if (frame !== null) cancelAnimationFrame(frame);
+  frame = null;
+  stop();
+}
+
+gamepadButton.addEventListener('click', () => {
+  if (typeof navigator.getGamepads !== 'function') {
+    padStatus.hidden = false;
+    padMessage('A kontrollerhez nyisd meg a vezérlőt Androidos Chrome-ban, HTTPS-ről.');
+    return;
+  }
+  gamepadMode = !gamepadMode;
+  gamepadButton.setAttribute('aria-pressed', String(gamepadMode));
+  padStatus.hidden = !gamepadMode;
+  padIndex = null;
+  suspendGamepad();
+  scheduleGamepad();
+});
+
+document.querySelector('#stop').addEventListener('click', stop);
+window.addEventListener('gamepaddisconnected', event => {
+  if (!gamepadMode || event.gamepad.index !== padIndex) return;
+  padIndex = null;
+  stop();
+  padMessage('A kontroller kapcsolata megszakadt.');
+  scheduleGamepad();
+});
+window.addEventListener('blur', () => {
+  pageActive = false;
+  suspendGamepad();
+});
+window.addEventListener('focus', () => {
+  pageActive = true;
+  scheduleGamepad();
+});
+window.addEventListener('pagehide', suspendGamepad);
+window.addEventListener('pageshow', scheduleGamepad);
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) suspendGamepad();
+  else scheduleGamepad();
+});
+const fullscreen = document.querySelector('#fullscreen');
+fullscreen.hidden = !document.documentElement.requestFullscreen;
+fullscreen.addEventListener('click', async () => {
+  try {
+    if (document.fullscreenElement) await document.exitFullscreen();
+    else {
+      await document.documentElement.requestFullscreen();
+      await screen.orientation?.lock?.('landscape');
+    }
+  } catch {
+    // The device can still be rotated manually.
+  }
+});
+</script>
+</html>
