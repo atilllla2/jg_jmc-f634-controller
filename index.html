@@ -15,6 +15,7 @@ button{color:inherit;background:#393d32;border:1px solid #585e4d;border-radius:1
 button:focus-visible,.rail:focus-visible{outline:2px solid #fff;outline-offset:3px}
 .pad-controls{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .pad-status{margin:0;color:#d9ddcd;font-size:.84rem;min-height:1.2em}
+#controller-test{margin:0;width:100%;max-height:28dvh;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;font-size:.8rem}
 #gamepad[aria-pressed=true]{background:#f5cb4e;color:#292410;border-color:transparent}
 #stop{background:#86392f;border-color:#a75043}
 .grid{grid-row:3;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
@@ -41,6 +42,7 @@ output{font-variant-numeric:tabular-nums;font-weight:700}
 <div class="pad-controls">
 <p id="pad-status" class="pad-status" role="status">Connect either motor, then drag its slider. Release to stop.</p>
 <button id="calibrate" hidden>Calibrate controller</button>
+<pre id="controller-test" hidden></pre>
 </div>
 <div class="grid">
 <section class="motor" aria-label="Left motor"></section>
@@ -59,7 +61,9 @@ output{font-variant-numeric:tabular-nums;font-weight:700}
 'use strict';
 const SERVICE = '0000fff0-0000-1000-8000-00805f9b34fb';
 const COMMAND = '0000fff2-0000-1000-8000-00805f9b34fb';
-const demo = new URLSearchParams(location.search).has('demo');
+const query = new URLSearchParams(location.search);
+const controllerTest = query.has('controller-test');
+const demo = controllerTest || query.has('demo');
 
 function packet(power) {
   const direction = power > 0 ? 1 : power < 0 ? 2 : 0;
@@ -81,6 +85,14 @@ let pageActive = true;
 const gamepadButton = document.querySelector('#gamepad');
 const padStatus = document.querySelector('#pad-status');
 const calibrateButton = document.querySelector('#calibrate');
+const controllerReport = document.querySelector('#controller-test');
+let lastTestKey = '';
+if (controllerTest) {
+  controllerReport.hidden = false;
+  padStatus.textContent = 'Controller test · No Bluetooth motor commands are sent.';
+  controllerReport.textContent = 'Tap Game controller, then press a button and move the sticks.';
+  window.addEventListener('keydown', event => { lastTestKey = event.code || event.key; });
+}
 
 class Motor {
   constructor(panel) {
@@ -282,22 +294,37 @@ function profileKey(pad) {
 }
 
 function loadProfile(pad) {
-  if (pad.mapping === 'standard' && pad.axes.length >= 4) {
-    return {sticks: [{axis: 1, center: 0, up: -1}, {axis: 3, center: 0, up: -1}], stop: 1};
-  }
   try {
     const saved = JSON.parse(localStorage.getItem(profileKey(pad)));
     if (saved?.sticks?.length === 2 && saved.sticks[0]?.axis !== saved.sticks[1]?.axis &&
         saved.sticks.every(stick => stick && Number.isInteger(stick.axis) && stick.axis >= 0 &&
           stick.axis < pad.axes.length && Number.isFinite(stick.center) && Math.abs(stick.center) <= 1 &&
           (stick.up === 1 || stick.up === -1)) &&
-        Number.isInteger(saved.stop) && saved.stop >= 0 && saved.stop < pad.buttons.length) {
+        (saved.stop === null || (Number.isInteger(saved.stop) && saved.stop >= 0 && saved.stop < pad.buttons.length))) {
       return saved;
     }
   } catch {
     // Calibration still works for the current session when storage is unavailable.
   }
+  if (pad.mapping === 'standard' && pad.axes.length >= 4) {
+    return {sticks: [{axis: 1, center: 0, up: -1}, {axis: 3, center: 0, up: -1}], stop: 1};
+  }
   return null;
+}
+
+function showControllerReport(pads) {
+  if (!controllerTest) return;
+  const connected = pads.filter(pad => pad?.connected);
+  const lines = connected.length ? connected.map(pad => {
+    const axes = pad.axes.map((value, index) => index + ':' + value.toFixed(2)).join(' ');
+    const buttons = pad.buttons.flatMap((button, index) => button.pressed ? [index] : []);
+    return (pad.id || 'Unnamed controller') + ' · ' + (pad.mapping || 'raw mapping') +
+      '\nAxes (' + pad.axes.length + '): ' + (axes || 'none') +
+      '\nButtons (' + pad.buttons.length + '): ' + (buttons.join(', ') || 'none pressed');
+  }) : ['No gamepad detected by this browser.'];
+  if (lastTestKey) lines.push('Last keyboard event: ' + lastTestKey);
+  const report = lines.join('\n\n');
+  if (controllerReport.textContent !== report) controllerReport.textContent = report;
 }
 
 function readStick(pad, stick) {
@@ -335,8 +362,10 @@ function calibrate(pad) {
       const delta = value - state.baseline[axis];
       if (Math.abs(delta) >= .35) moved.push({axis, delta});
     });
-    if (moved.length !== 1 || Math.abs(moved[0].delta) < .55) return;
-    const {axis, delta} = moved[0];
+    moved.sort((a, b) => Math.abs(b.delta) - Math.abs(a.delta));
+    const strongest = moved[0];
+    if (!strongest || Math.abs(strongest.delta) < .45) return;
+    const {axis, delta} = strongest;
     state.sticks.push({axis, center: state.baseline[axis], up: Math.sign(delta)});
     state.phase = first ? 'center-right' : 'center-left';
     padMessage('Release the stick to its center.');
@@ -350,14 +379,14 @@ function calibrate(pad) {
     return;
   }
   const pressed = pad.buttons.findIndex(button => button.pressed);
-  if (state.phase === 'center-right') {
+  if (state.phase === 'center-right' && pad.buttons.length > 0) {
     if (pressed !== -1) return;
     state.phase = 'stop-button';
     padMessage('Press the button you want to use to stop both motors, for example B.');
     return;
   }
-  if (pressed === -1) return;
-  profile = {sticks: state.sticks, stop: pressed};
+  if (pad.buttons.length > 0 && pressed === -1) return;
+  profile = {sticks: state.sticks, stop: pressed === -1 ? null : pressed};
   calibration = null;
   try { localStorage.setItem(profileKey(pad), JSON.stringify(profile)); } catch {}
   padMessage('Controller calibrated. Release the stop button and center both sticks.');
@@ -371,6 +400,7 @@ function pollGamepad() {
     pads = Array.from(navigator.getGamepads());
   } catch {
     stop();
+    if (controllerTest) controllerReport.textContent = 'Gamepad access failed. Open this page directly in Chrome.';
     padMessage('This browser did not grant access to the controller.');
     return;
   }
@@ -380,14 +410,17 @@ function pollGamepad() {
     stop();
   }
 
-  const usable = item => item?.connected && item.axes.length >= 2 && item.buttons.length > 0;
+  showControllerReport(pads);
+  const usable = item => item?.connected && item.axes.length >= 2;
   const pad = padIndex === null ? (
     pads.find(item => usable(item) && item.mapping === 'standard' && item.axes.length >= 4) ??
     pads.find(item => usable(item) && /gamesir.*t3s/i.test(item.id)) ??
     pads.find(usable)
   ) : pads[padIndex];
   if (!pad) {
-    padMessage('Pair your controller in Android settings, then press a button on it.');
+    padMessage(pads.some(item => item?.connected) ?
+      'Controller detected, but the browser does not report two analog axes. Try its Android mode.' :
+      'No gamepad detected. Connect it in Android Bluetooth settings, then press a button or move a stick.');
     scheduleGamepad();
     return;
   }
@@ -395,7 +428,7 @@ function pollGamepad() {
     padIndex = pad.index;
     padId = pad.id;
     profile = loadProfile(pad);
-    calibrateButton.hidden = pad.mapping === 'standard' && pad.axes.length >= 4;
+    calibrateButton.hidden = false;
   }
   selectedPad = pad;
   if (calibration) {
@@ -413,8 +446,8 @@ function pollGamepad() {
       if (!armed && powers.every(power => power === 0)) armed = true;
       if (armed) {
         motors.forEach((motor, index) => motor.applyGamepad(powers[index]));
-        padMessage(pad.mapping === 'standard' ? 'Controller active · B stops both motors. Touch sliders also work.' :
-          'Controller active · Your assigned button stops both motors. Touch sliders also work.');
+        padMessage(profile.stop === null ? 'Controller active · Use STOP both on screen.' :
+          'Controller active · Use the assigned stop button or the touch sliders.');
       } else {
         padMessage('Center both sticks to enable controller input. Touch sliders also work.');
       }
@@ -437,12 +470,14 @@ function suspendGamepad() {
 gamepadButton.addEventListener('click', () => {
   if (typeof navigator.getGamepads !== 'function') {
     padStatus.hidden = false;
+    if (controllerTest) controllerReport.textContent = 'This browser does not provide the Gamepad API.';
     padMessage('Open this HTTPS page directly in Chrome on Android to use a controller.');
     return;
   }
   gamepadMode = !gamepadMode;
   gamepadButton.setAttribute('aria-pressed', String(gamepadMode));
-  if (!gamepadMode) padMessage('Connect either motor, then drag its slider. Release to stop.');
+  if (!gamepadMode) padMessage(controllerTest ? 'Controller test paused.' :
+    'Connect either motor, then drag its slider. Release to stop.');
   forgetPad();
   suspendGamepad();
   scheduleGamepad();
